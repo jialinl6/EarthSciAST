@@ -174,6 +174,7 @@ include("testutils.jl")  # shared prelude: repo root, AST builders, _normj, _req
     include("range_restricted_rhs_test.jl")               # select / halo / restrict / lanes (API_SPEC §5.8)
     include("conformance_range_restricted_rhs_test.jl")   # CONFORMANCE_SPEC §5.50
     include("public_rhs_program_test.jl")                 # reentrant rhs! (API_SPEC §5.8, #541)
+    include("oop_buffer_drop_test.jl")                    # ESS_OOP_BUFFER_DROP: buffers left out of the compiled product's container
     include("program_build_test.jl")                      # esm_problem(…; program_build = true)
     include("conformance_public_rhs_program_test.jl")     # CONFORMANCE_SPEC §5.51
     include("strip_and_expose_conformance_test.jl")       # CONFORMANCE_SPEC §5.57

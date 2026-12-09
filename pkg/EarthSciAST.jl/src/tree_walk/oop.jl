@@ -734,9 +734,28 @@ out-of-place product carries it as a field (a compiled backend passes an aligned
 container of device arrays to the explicit-buffers form), and every build
 publishes it on the `inspect` sink, which is how it reaches
 [`forcing_buffers`](@ref)`(prob)` on an `EsmProblem` whatever compiler built it.
+
+`ESS_OOP_BUFFER_DROP` (optional; a regular expression, read at build) leaves the
+buffers whose NAME matches it out of the container. A compiled backend takes
+every published buffer as a program argument, read or not. A component whose
+whole calculation sits in the discrete cache (one evaluated once per step from
+a step-clock buffer, such as a column radiative-transfer solve) registers each
+of its intermediate caches here — thousands of them — although only other
+HOST fills read them; the compiled programs then carry thousands of dead
+arguments (measured on ReSEACT with such a component: 1,981 buffer arguments
+and a 34-minute stall in a gradient run against base compile times with them
+left out). The switch names the buffers no compiled program reads, e.g.
+`^FJColumn\\.(?!Fc_)` for "everything of that component except its outputs".
+It cannot make a program silently wrong: a read of a buffer that is not in
+the container is refused by name at lowering (`ext/reactant_direct/values.jl`).
+Unset (the default), every buffer is published, as before. The dropped caches
+stay in `pgather` and in their `DiscreteMaterializer`, so host fills and
+`materialize!` are untouched.
 """
 function _forcing_buffer_container(pgather)
     buf_names = sort!(String[String(k) for k in keys(pgather)])
+    drop = get(ENV, "ESS_OOP_BUFFER_DROP", "")
+    isempty(drop) || (re = Regex(drop); filter!(n -> !occursin(re, n), buf_names))
     host_bufs = NamedTuple{Tuple(Symbol(n) for n in buf_names)}(
         Tuple((pgather[n]::_PGatherArray).flat for n in buf_names)
     )
