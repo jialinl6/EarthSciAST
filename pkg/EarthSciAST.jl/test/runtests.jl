@@ -57,6 +57,10 @@ include("testutils.jl")  # shared prelude: repo root, AST builders, _normj, _req
     # …and its evaluation: the ordered sweep, under both compilers and on every
     # route (CONFORMANCE_SPEC §5.19).
     include("recurrence_sweep_test.jl")
+    # Recurrence groups filled in the discrete caches, and the sweep's build
+    # options (temporaries, fusion, slice aliasing, the first loop writing, the
+    # lane guard): each gives the default's values to the bit.
+    include("recurrence_group_discrete_test.jl")
     # Observed dependency cycles (esm-spec §4.9.6, issue #181). Sits beside the
     # recurrence pass because the two share the CANDIDACY gate that decides
     # which of them owns a self-edge (CONFORMANCE_SPEC §5.19.5).
