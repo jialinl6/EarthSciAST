@@ -1582,8 +1582,18 @@ function _ix_compile(e::ASTExpr, idx_names::Vector{String}, const_arrays::Abstra
             end; xs
         )
         if op == "index"
-            (length(c) >= 2 && c[1] isa VarExpr) || return nothing
-            arr = get(const_arrays, (c[1]::VarExpr).name, nothing)
+            length(c) >= 2 || return nothing
+            tbl = c[1]
+            # The table is a named const array or an inline `const` literal,
+            # the two spellings `_eval_const_int` reads; the literal through
+            # the same interning (`_intern_inline_const`).
+            arr = if tbl isa VarExpr
+                get(const_arrays, tbl.name, nothing)
+            elseif tbl isa OpExpr && tbl.op == "const" && tbl.value isa AbstractVector
+                _intern_inline_const(tbl, const_arrays)[1]
+            else
+                nothing
+            end
             data = arr isa BoundedConstArray ? arr.data : arr
             (data isa Array{Float64} && ndims(data) == length(c) - 1) || return nothing
             xs = _IdxNode[]

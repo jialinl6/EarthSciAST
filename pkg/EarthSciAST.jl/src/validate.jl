@@ -2209,6 +2209,19 @@ function _check_undefined_index_set!(
     return errors
 end
 
+# The array-shaped entries of a shape table outside `exclude`, without a copy
+# (see `faq_bare_array_operands`). Only what the walks below ask of it.
+struct _ShapedView{X}
+    d::Dict{String, Vector{String}}
+    exclude::X
+end
+function Base.haskey(s::_ShapedView, k)
+    v = get(s.d, k, nothing)
+    return v !== nothing && !isempty(v) && !(k in s.exclude)
+end
+Base.getindex(s::_ShapedView, k) = s.d[k]
+Base.isempty(s::_ShapedView) = isempty(s.d)
+
 """
     faq_bare_array_operands(expr, var_shapes) -> Vector{Tuple{String,String,Vector{String}}}
 
@@ -2239,10 +2252,20 @@ function faq_bare_array_operands(
         expr::ASTExpr, var_shapes::AbstractDict; exclude = (), opaque_applications::Bool = false
     )
     found = Tuple{String, String, Vector{String}}[]
-    shaped = Dict{String, Vector{String}}(
-        String(n) => String[String(x) for x in s]
-            for (n, s) in var_shapes if !isempty(s) && !(String(n) in exclude)
-    )
+    # `validate` and the build call this once per equation with the model's one
+    # shape table. Copying the table per call (to drop the scalars and the
+    # excluded names) is quadratic in the number of variables (measured: 19 % of
+    # the build of a part with 19,497 array equations), so a table already in
+    # the working form is read through a view that applies both tests at each
+    # lookup instead.
+    shaped = if var_shapes isa Dict{String, Vector{String}}
+        _ShapedView(var_shapes, exclude)
+    else
+        Dict{String, Vector{String}}(
+            String(n) => String[String(x) for x in s]
+                for (n, s) in var_shapes if !isempty(s) && !(String(n) in exclude)
+        )
+    end
     isempty(shaped) && return found
     opaque = e -> e.op == "apply_expression_template" ||
         (opaque_applications && e.template_origin !== nothing)

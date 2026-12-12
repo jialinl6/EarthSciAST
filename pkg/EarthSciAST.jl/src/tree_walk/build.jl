@@ -3162,9 +3162,22 @@ end
 # Dependency order over the discrete-materialize vars (a cache that gathers another
 # cache must fill AFTER it). Mirrors `_geom_setup_order`.
 function _discrete_fill_order(discrete_vars, discrete_defs)
+    # Each var's dependencies among the discrete vars, read off its definition
+    # ONCE: `_dependency_order` asks for them again at every pass, and it makes
+    # as many passes as the longest dependency chain is deep, so a walk of the
+    # definition per question is quadratic in a long chain of caches (measured:
+    # 28 % of the build of a chemistry part with 19,486 discrete caches).
+    # A recurrence's read of itself is a read of cells its own sweep has already
+    # published, not a dependency among the caches.
+    deps = Dict{String, Set{String}}()
+    for n in discrete_vars
+        deps[n] = delete!(
+            Set{String}(intersect(_referenced_var_names(discrete_defs[n]), discrete_vars)), n
+        )
+    end
     return _dependency_order(
         collect(discrete_vars),
-        n -> intersect(_referenced_var_names(discrete_defs[n]), discrete_vars);
+        n -> deps[n];
         on_cycle = done -> throw(
             TreeWalkError(
                 "E_TREEWALK_DISCRETE_MATERIALIZE",
@@ -3263,6 +3276,77 @@ end
 # since the last fill, so a direct in-place write to a live buffer followed by
 # `notify_forcing_refresh!` reaches a forcing-derived field too, as it reaches
 # the time tiers. Returns `nothing` when there is nothing to fill.
+# A discrete var defined as ONE WHOLE SLICE of another discrete var along that
+# var's trailing axis — `V[k…] = S[k…, q]`, every index of `V` the bare symbol
+# of its own axis, nothing contracted, filtered or joined — holds, cell for
+# cell, block `q` of `S`'s cache: in column-major order a trailing-axis slice is
+# a contiguous run. Such a `V` gets no cache of its own and no fill: its cache
+# IS that run of `S`'s memory (`_alias_cache_block`), so a reader of `V` reads
+# what `S`'s fill wrote, with no copy. This is what every member of a recurrence
+# group is after the stacking (recurrence_group.jl): without it each member is
+# copied out of the stacked array at every refill, read or not.
+# ESS_DISCRETE_SLICE_ALIAS=0 (read at build) keeps the copies.
+# Returns `(S, q)`, or `nothing` when `rop` is not such a slice.
+function _discrete_trailing_slice(rop::OpExpr, idx_names::Vector{String}, discrete_defs::AbstractDict)
+    isempty(idx_names) && return nothing
+    (
+        rop.reduce === nothing && rop.filter === nothing && rop.join === nothing &&
+            rop.key === nothing && rop.distinct !== true
+    ) || return nothing
+    length(_ranges_dict(rop)) == length(idx_names) || return nothing    # a range is left to contract
+    b = rop.expr_body
+    (
+        b isa OpExpr && b.op == "index" && length(b.args) == length(idx_names) + 2 &&
+            b.args[1] isa VarExpr
+    ) || return nothing
+    src = (b.args[1]::VarExpr).name
+    haskey(discrete_defs, src) || return nothing
+    for d in eachindex(idx_names)
+        a = b.args[d + 1]
+        (a isa VarExpr && a.name == idx_names[d]) || return nothing
+    end
+    q = b.args[end]
+    q isa IntExpr && return (src, Int(q.value))
+    (q isa NumExpr && isinteger(q.value)) && return (src, Int(q.value))
+    return nothing
+end
+
+_discrete_slice_alias_enabled() = get(ENV, "ESS_DISCRETE_SLICE_ALIAS", "") != "0"
+
+_discrete_fill_timing_enabled() = get(ENV, "ESS_DISCRETE_FILL_TIMING", "") == "1"
+const _DISCRETE_FILL_TIMING = Any[]       # per materializer built with the switch: (var names, seconds per var, refills)
+
+# The fills of every materializer built with ESS_DISCRETE_FILL_TIMING=1, slowest
+# first: seconds per refill of each var, and the same summed over the vars whose
+# names differ only in their digits (`AMF_12` and `AMF_13` are one family).
+function _discrete_fill_timing_report(io::IO = stdout; top::Int = 40)
+    for (names, secs, nref) in _DISCRETE_FILL_TIMING
+        n = max(nref[], 1)
+        tot = sum(secs) / n
+        println(io, "discrete fills: ", length(names), " vars, ", nref[], " refills, ", round(tot; digits = 5), " s per refill in the fills")
+        fam = Dict{String, Tuple{Float64, Int}}()
+        for (nm, t) in zip(names, secs)
+            k = replace(nm, r"\d+" => "#")
+            a = get(fam, k, (0.0, 0))
+            fam[k] = (a[1] + t / n, a[2] + 1)
+        end
+        ks = sort!(collect(keys(fam)); by = k -> -fam[k][1])
+        for k in ks[1:min(top, length(ks))]
+            println(io, "  ", rpad(first(k, 70), 72), lpad(fam[k][2], 5), " vars  ", lpad(round(fam[k][1] * 1.0e3; digits = 3), 9), " ms  ", lpad(round(100 * fam[k][1] / max(tot, 1.0e-30); digits = 1), 5), " %")
+        end
+    end
+    return nothing
+end
+
+# An `Array` over `prod(dims)` elements of `src`'s memory from element `off + 1`
+# on: the same `Memory`, so the collector keeps it alive with either array.
+# `nothing` on a Julia without `Memory` (before 1.11): the caller then copies.
+function _alias_cache_block(src::Array{Float64}, off::Int, dims::Vector{Int})
+    (isdefined(Base, :wrap) && isdefined(Base, :memoryref) && hasfield(typeof(src), :ref)) || return nothing
+    (off >= 0 && off + prod(dims) <= length(src)) || return nothing
+    return Base.wrap(Array, Base.memoryref(getfield(src, :ref), off + 1), Tuple(dims))::Array{Float64}
+end
+
 function _build_discrete_materializer!(
         mut::DiscreteMaterializer,
         discrete_vars, discrete_defs::Dict{String, ASTExpr}, resolved_obs::Dict{String, ASTExpr},
@@ -3273,6 +3357,8 @@ function _build_discrete_materializer!(
     order = _discrete_fill_order(discrete_vars, discrete_defs)
     caches = Dict{String, Array{Float64}}()
     cells_of = Dict{String, Tuple{Vector{String}, Vector{Vector{Int}}}}()
+    aliased = Set{String}()               # vars whose cache is a run of another var's (see `_discrete_trailing_slice`)
+    alias_on = _discrete_slice_alias_enabled()
     # 1. Allocate + register EVERY cache first, so a fill body that gathers another
     #    discrete cache resolves to a pgather over it (values filled later, in order).
     for name in order
@@ -3298,7 +3384,20 @@ function _build_discrete_materializer!(
             )
         end
         dims = isempty(rngs) ? Int[1] : Int[length(r) for r in rngs]
-        cache = zeros(Float64, dims...)
+        cache = nothing
+        sl = alias_on ? _discrete_trailing_slice(rop, idx_names, discrete_defs) : nothing
+        if sl !== nothing && haskey(caches, sl[1])      # its source precedes it in `order`
+            srcc = caches[sl[1]]
+            sd = size(srcc)
+            if length(sd) == length(dims) + 1 && collect(sd[1:(end - 1)]) == dims && 1 <= sl[2] <= sd[end]
+                cache = _alias_cache_block(srcc, (sl[2] - 1) * prod(dims), dims)
+            end
+        end
+        if cache === nothing
+            cache = zeros(Float64, dims...)
+        else
+            push!(aliased, name)
+        end
         caches[name] = cache
         pgather[name] = _PGatherArray(vec(cache), collect(size(cache)), true)
         cells_of[name] = (idx_names, rngs)
@@ -3313,6 +3412,10 @@ function _build_discrete_materializer!(
     #    vars are excluded from `resolved_obs`).
     fills = Any[]                         # one per var, in dependency order
     for name in order
+        if name in aliased                # its cache is its source's memory: nothing to fill
+            push!(fills, _ -> nothing)
+            continue
+        end
         rop = discrete_defs[name]::OpExpr
         rop_res = isempty(resolved_obs) ? rop : _sub_preserving(rop, resolved_obs)
         rop_res isa OpExpr ||
@@ -3390,9 +3493,23 @@ function _build_discrete_materializer!(
     epoch = mut.epoch
     # The build's forcing epoch as the last fill left it.
     filled_epoch = Ref{UInt64}(0)
+    # ESS_DISCRETE_FILL_TIMING=1 (read at build; a diagnostic): the seconds each
+    # var's fill takes, summed over the refills, for `_discrete_fill_timing_report`.
+    ftime = _discrete_fill_timing_enabled() ? zeros(Float64, length(fills)) : nothing
+    fcount = Ref(0)
+    ftime === nothing || push!(_DISCRETE_FILL_TIMING, (copy(order), ftime, fcount))
     function materialize!(q = filled_p[])
-        for fill in fills
-            fill(q)
+        if ftime === nothing
+            for fill in fills
+                fill(q)
+            end
+        else
+            for (i, fill) in enumerate(fills)
+                t0 = time_ns()
+                fill(q)
+                ftime[i] += (time_ns() - t0) * 1.0e-9
+            end
+            fcount[] += 1
         end
         filled_p[] = q
         stamp[] = _pstamp(q)
@@ -3404,7 +3521,28 @@ function _build_discrete_materializer!(
         filled_epoch[] = _epoch_value(epoch)
         return nothing
     end
+    # Each fill is its own closure over its own generated kernels, so the first
+    # `materialize!` would compile them one after the other. Unless
+    # ESS_CODEGEN_PARALLEL_COMPILE=0, compile them on the available threads
+    # first (`_cg_precompile_parallel`, the pool the right-hand side's parallel
+    # compile uses). Only when the compiling happens moves; a signature that
+    # fails to compile here compiles at its first call as before.
+    if _cg_parallel_compile_enabled() && _threads_available() && length(fills) > 1
+        try
+            _cg_precompile_parallel(Any[Tuple{Core.Typeof(f), Core.Typeof(pp)} for f in fills])
+        catch err
+            @debug(
+                "Parallel compile of the discrete fills failed; the first fill compiles instead",
+                exception = (err, catch_backtrace())
+            )
+        end
+    end
+    get(ENV, "ESS_RECURRENCE_SWEEP_REPORT", "") == "1" && !isempty(aliased) && println(
+        "ess discrete caches: ", length(aliased), " of ", length(order),
+        " are whole slices of another cache and share its memory (no copy)"
+    )
     materialize!()          # initial fill — valid caches for u0 seeding + first step
+    ftime === nothing || (fill!(ftime, 0.0); fcount[] = 0)      # the timing starts after the build's own fill
     mut.caches = caches
     mut.materialize! = materialize!
     mut.var_order = order
@@ -3574,6 +3712,30 @@ function _compile_discrete_fill(
     blk = name => (ones(Int, nd), copy(dims))
     L = StateLayout(String[], [blk])
     avi = Dict{String, Tuple{Vector{Int}, Vector{Int}}}(blk)
+    if recurrence_self_reference_kind(name, def) === :indexed
+        # A recurrence's fill is its ordered sweep (recurrence_sweep.jl, the one
+        # implementation every other fill route uses), compiled against the
+        # layout whose only block is the cache and run as the level's sweep
+        # section.
+        sw = _with_own_state_slot_tables() do
+            _with_rule_alias(name, name) do
+                _compile_recurrence_sweep(
+                    name, def, dims, nothing, resolved_obs, avi, L,
+                    const_arrays, pgather, param_sym_set, reg_funcs
+                )
+            end
+        end
+        _check_discrete_fill_state_free(sw.body, name)
+        _record_rule!(name, :observed, _recurrence_tier(sw))
+        nokern, _ = _merge_acc_kernel_classes(_AccKernel[])
+        rlevels = (
+            (
+                Tuple{Int, _Node}[], _make_kernel_section(nokern), _ScanFold[],
+                _make_contraction_section(_ArrayContraction[]), (sw,),
+            ),
+        )
+        return p -> (_fill_obs_levels!(rlevels, cvec, p, 0.0, Float64); nothing)
+    end
     feqs = _materialized_fill_equations(name, def, dims)
     rec = _build_record()
     n0 = rec === nothing ? 0 : length(rec.rules)
@@ -4276,10 +4438,13 @@ function _build_lower_and_classify(
     # both sets are empty and the inline sets are untouched (byte-identical pre-cut).
     # ---- Causal self-references (esm-spec §4.3.1.1, recurrence_sweep.jl) ----
     # Array observeds whose own definition reads `index(self, …)`. Each is
-    # materialized into a buffer by an ordered sweep under every compiler, so it
-    # is kept out of every cut below that would move it elsewhere, together with
-    # everything that reads it (a discrete- or const-cadence fill runs outside
-    # the right-hand side, where its buffer is not filled).
+    # materialized into a buffer by an ordered sweep under every compiler. A
+    # recurrence that reads no state and no `t` belongs to the discrete cut like
+    # any other forcing-derived field: its cache is filled by the same sweep
+    # (`_compile_discrete_fill`), once per forcing refresh instead of at every
+    # right-hand-side call, and its readers go with it. It is kept out of the
+    # const cut together with everything that reads it (a const-cadence fill
+    # has no sweep route).
     recur_vars = _recurrence_names(
         Dict{String, ASTExpr}(
             (eq.lhs::VarExpr).name => eq.rhs
@@ -4302,7 +4467,6 @@ function _build_lower_and_classify(
         )
         if !isempty(recur_vars)
             reach = _recurrence_readers(equations, recur_vars)
-            setdiff!(discrete_vars, reach)
             setdiff!(const_mat_vars, reach)
         end
         setdiff!(geom_inline_vars, discrete_vars)
@@ -4361,8 +4525,9 @@ function _build_lower_and_classify(
     _refuse_unmaterialized_gated(filter(kv -> first(kv) in gated_geom_vars, skipped))
     # A recurrence cannot be inlined into its readers — its cells are defined by
     # one another — so it is materialized whatever the compiler, and whether or
-    # not anything reads it: the output-time routes read the same buffer.
-    union!(mat_array_vars, recur_vars)
+    # not anything reads it: the output-time routes read the same buffer. One
+    # that went into the discrete cut has its cache there and no per-call buffer.
+    union!(mat_array_vars, setdiff(recur_vars, discrete_vars))
 
     return (;
         equations, folded_array_obs,
@@ -5596,15 +5761,20 @@ function _build_evaluator_impl(
         insp.observed_build = Ref{Any}(nothing)
         insp.observed_ctx = nothing
     end
-    out = _with_compiler_plan(plan) do
-        _with_build_record(record) do
-            try
-                return _build_evaluator_impl_pools(model; kwargs...)
-            finally
-                # The report is filled even when the build THREW: a refusal is
-                # exactly the case a caller wants the partial tier record for.
-                insp isa BuildInspection &&
-                    (insp.compiler_report = _finish_report(record))
+    # The group temporaries of this build's stacked model (recurrence_group.jl),
+    # for the sweeps this task emits while it builds.
+    gtemps = stacked === nothing ? nothing : stacked[3]
+    out = task_local_storage(:ess_group_temporaries, gtemps) do
+        _with_compiler_plan(plan) do
+            _with_build_record(record) do
+                try
+                    return _build_evaluator_impl_pools(model; kwargs...)
+                finally
+                    # The report is filled even when the build THREW: a refusal is
+                    # exactly the case a caller wants the partial tier record for.
+                    insp isa BuildInspection &&
+                        (insp.compiler_report = _finish_report(record))
+                end
             end
         end
     end

@@ -69,6 +69,7 @@ struct _RecurrenceSweep{F, TB}
     base::Int                           # slot of cell lo in the extended vector
     strides::Vector{Int}                # column-major strides of the buffer block
     ncells::Int
+    tcache::_SecTCache                  # thread verdict over the lanes (`nest` writing); serial otherwise
 end
 
 # The sweep order: the recurrence axis, then the others in `output_idx` order.
@@ -392,7 +393,7 @@ function _compile_recurrence_sweep(
     ncells = prod(ext)
     draft = _RecurrenceSweep(
         name, nothing, (), body, fold, out_refs, rg.cur,
-        order, lo, ext, blk.base, copy(blk.strides), ncells
+        order, lo, ext, blk.base, copy(blk.strides), ncells, _SecTCache(0, false)
     )
     if _codegen_disabled()
         return _walked_recurrence(
@@ -403,7 +404,9 @@ function _compile_recurrence_sweep(
             )
         )
     end
-    gen = _try_codegen_recurrence(draft)
+    gen = _try_codegen_recurrence(
+        draft; member = something(findfirst(==(RECURRENCE_MEMBER_SYM), idx_names), 0)
+    )
     if gen isa Symbol
         return _walked_recurrence(
             draft, _percell_license(
@@ -423,7 +426,7 @@ function _walked_recurrence(d::_RecurrenceSweep{Nothing}, lic::_PerCellLicense)
     _note_recurrence!(:recurrence_walk)
     return _RecurrenceSweep(
         d.name, lic, (), d.body, d.fold, d.out_refs, d.cur,
-        d.order, d.lo, d.dims, d.base, d.strides, d.ncells
+        d.order, d.lo, d.dims, d.base, d.strides, d.ncells, _SecTCache(0, false)
     )
 end
 
@@ -455,11 +458,28 @@ end
     _walk_recurrence!(sw, ue, p, t, T)
     return nothing
 end
+# The emitted sweep takes a chunk number and a chunk count: the `nest` writing
+# runs the lanes `_chunk_ordinals` gives that chunk, the `cell` writing ignores
+# them (it is always called as chunk 1 of 1). A lane writes only its own cells
+# and reads, of the sweep's block, only its own, so chunks of lanes commute and
+# the values are those of the serial sweep whichever thread runs which lane.
+struct _RecurChunk{F, TB}
+    f::F
+    tabs::TB
+end
+@inline (b::_RecurChunk)(args, c::Int, nchunks::Int) =
+    b.f(args[1], args[2], args[3], b.tabs, c, nchunks)
+
 @inline function _run_recurrence_sweep!(
         sw::_RecurrenceSweep, ue, p, t,
         ::Type{T}
     ) where {T}
-    sw.gen(ue, p, t, sw.tabs)
+    tc = sw.tcache
+    if _threads_available() && _sec_prep_threads!(tc).state == 1
+        _run_chunked!(tc, _RecurChunk(sw.gen, sw.tabs), (ue, p, t))
+    else
+        sw.gen(ue, p, t, sw.tabs, 1, 1)
+    end
     return nothing
 end
 
@@ -539,11 +559,438 @@ end
 
 # ---- native: the sweep as one generated function -----------------------------
 #
-# The walked form's loop written as code. `c` is the sweep position; the output
-# indices decode from it exactly as `_walk_recurrence!` decodes them, and a
-# self-read compares its own position against `c` (`_cg_recur_gather`). Returns a
-# `_RecurrenceSweep` carrying the function, or the emitter's decline reason.
-function _try_codegen_recurrence(sw::_RecurrenceSweep)
+# TWO WRITINGS OF THE SAME CELLS. Every cell's value is the same expression in
+# both, evaluated in binary64 from the same inputs, so they agree bit for bit;
+# what differs is the loop around the cells.
+#
+# `cell` (the first writing, `_try_codegen_recurrence_cell`): one loop over the
+# sweep position `c`, the output indices decoded from it by a remainder and a
+# division per axis, exactly as `_walk_recurrence!` decodes them. For a stacked
+# recurrence group (recurrence_group.jl) the cell body is the chain
+# `ifelse(member == 1, body_1, ifelse(member == 2, body_2, …))`, so member `p` of
+# `M` pays `p` comparisons before its own arithmetic: on a 72-member group (the
+# 4 x 4 block elimination of a radiative-transfer column) that is 2,628
+# comparisons and 360 integer divisions per frame cell around the arithmetic.
+#
+# `nest` (the default, below): plain nested loops over the output indices, no
+# decoding. A self-read has lag 0 off the recurrence axis (`_recurrence_axis`),
+# so the cells of one LANE (one position of every other frame axis) depend on
+# no other lane: the lanes are the outer loops and each lane runs its whole
+# recurrence, with the same values as the ordered sweep. On a stacked group
+# whose member axis is the trailing one, the member loop is written out: `M`
+# cell bodies in member order, each the chain resolved for its member at build
+# (`_recur_member_body`), so no comparison is left in the loop.
+#
+# A self-read still compares its own sweep position against the cell's
+# (`_cg_recur_gather`): `c` is computed from the indices, not counted, and is
+# the position the ordered sweep gives the cell.
+#
+# ESS_RECURRENCE_SWEEP=cell (read at build) selects the first writing.
+_recurrence_sweep_form() = get(ENV, "ESS_RECURRENCE_SWEEP", "nest") == "cell" ? :cell : :nest
+
+# The members of a stacked group this emitter writes out. A group larger than
+# this keeps the member loop (and its chain): the emitted function grows with
+# the sum of the member bodies either way, but a written-out member loop also
+# gives up the one-function-for-every-size property along that axis, which is
+# only harmless because the member count is a property of the document.
+const _RECUR_MEMBER_UNROLL_MAX = 1024
+
+# `member == q` as the stacking writes it (`==` of the member axis's counter and
+# an integer literal, either way round): `q`. Anything else: `nothing`.
+function _recur_member_test(c::_Node, mref)
+    (c.kind === _NK_OP && c.op === :(==) && length(c.children) == 2) || return nothing
+    a, b = c.children
+    v = if a.kind === _NK_LOOPVAR && a.payload === mref && b.kind === _NK_LITERAL
+        b.literal
+    elseif b.kind === _NK_LOOPVAR && b.payload === mref && a.kind === _NK_LITERAL
+        a.literal
+    else
+        return nothing
+    end
+    return isinteger(v) ? Int(v) : nothing
+end
+
+# The stacked cell body with the member axis fixed at `p`: every
+# `ifelse(member == q, a, b)` replaced by `a` (q == p) or `b` (q != p), which is
+# what evaluating it at that member returns. A node the walk does not change is
+# returned as it is, so shared sub-trees stay shared.
+function _recur_member_body(nd::_Node, mref, p::Int, memo::_NodeMap{_Node}, nres::Base.RefValue{Int})
+    got = get(memo, nd, nothing)
+    got === nothing || return got
+    r = nd
+    q = (nd.kind === _NK_OP && nd.op === :ifelse && length(nd.children) == 3) ?
+        _recur_member_test(nd.children[1], mref) : nothing
+    if q !== nothing
+        nres[] += 1
+        r = _recur_member_body(nd.children[q == p ? 2 : 3], mref, p, memo, nres)
+    elseif !isempty(nd.children)
+        ch = _Node[_recur_member_body(c, mref, p, memo, nres) for c in nd.children]
+        any(i -> ch[i] !== nd.children[i], eachindex(ch)) &&
+            (r = _Node(nd.kind, nd.op, nd.literal, nd.idx, nd.sym, nd.payload, ch))
+    end
+    memo[nd] = r
+    return r
+end
+
+# What a self-read needs to know of the `nest` writing's cell while that cell's
+# body is emitted (`_cg_recur_gather_nest`). Held in the emitting task's local
+# storage for the duration of the emission.
+struct _RecurNest
+    cur::Base.RefValue{Int}               # the sweep's cursor: identifies its own self-reads
+    out_refs::Vector{Base.RefValue{Int}}
+    isyms::Vector{Symbol}                 # the output-index locals
+    lo::Vector{Any}
+    st::Vector{Any}
+    axis::Int
+    member::Int                           # the written-out member axis, or 0
+    p::Base.RefValue{Int}                 # the member whose body is being emitted
+    offv::Symbol                          # buffer offset of the cell being written
+    nfast::Base.RefValue{Int}
+    nslow::Base.RefValue{Int}
+    mv::Vector{Symbol}                    # written-out member axis: the local that holds each member's value of the cell being written
+    nlocal::Base.RefValue{Int}
+    lagged::Vector{Bool}                  # written-out member axis: members the group reads at an earlier position
+end
+
+# A subscript that is the axis's own counter minus an integer constant: that
+# constant (the lag; 0 for the counter itself). Anything else: `nothing`.
+function _recur_sub_lag(c::_Node, ref)
+    c.kind === _NK_LOOPVAR && return c.payload === ref ? 0 : nothing
+    (c.kind === _NK_OP && length(c.children) == 2) || return nothing
+    a, b = c.children
+    isctr(x) = x.kind === _NK_LOOPVAR && x.payload === ref
+    isint(x) = x.kind === _NK_LITERAL && isinteger(x.literal) && abs(x.literal) < 1.0e9
+    c.op === :- && isctr(a) && isint(b) && return Int(b.literal)
+    c.op === :+ && isctr(a) && isint(b) && return -Int(b.literal)
+    c.op === :+ && isctr(b) && isint(a) && return -Int(a.literal)
+    return nothing
+end
+
+# A self-read in the `nest` writing whose every subscript is the cell's own
+# index (off the recurrence axis), the recurrence counter minus a constant lag,
+# and — on a written-out member axis — a member constant. Its slot is then the
+# cell's own buffer offset shifted by the lag and the member distance, in
+# integer arithmetic, and what `_cg_recur_gather` checks per read is known when
+# the code is written: the off-axis subscripts are the cell's (inside the block
+# because the cell is), the member is inside the frame, and the cell read is
+# published before this one (an earlier position of the lane, or an earlier
+# member of the same frame cell). One check is left for a lagged read: that the
+# earlier position is inside the block, which is where the general read faults
+# too. `nothing` for any other read: the general emission then writes it.
+function _cg_recur_gather_nest(ctx::_CGCtx, ni::_RecurNest, nd::_Node, rg::_RecurGather, cv::Symbol)
+    ch = nd.children
+    rank = length(ni.isyms)
+    length(ch) == rank || return nothing
+    lag = 0
+    dm = 0
+    q = 0
+    for d in 1:rank
+        c = ch[d]
+        if d == ni.member
+            (c.kind === _NK_LITERAL && isinteger(c.literal)) || return nothing
+            q = Int(c.literal)
+            (1 <= q <= rg.dims[d] && rg.lo[d] == 1) || return nothing
+            dm = q - ni.p[]
+        else
+            k = _recur_sub_lag(c, ni.out_refs[d])
+            k === nothing && return nothing
+            if d == ni.axis
+                lag = k
+            elseif k != 0
+                return nothing
+            end
+        end
+    end
+    (lag >= 1 || (lag == 0 && ni.member != 0 && dm < 0)) || return nothing
+    (lag >= 1 && ni.member != 0) && (ni.lagged[q] = true)
+    base = _cg_geo!(ctx, rg.base, (rg, :base))
+    slot = Any[base, ni.offv]
+    lag == 0 || push!(slot, :($(-lag) * $(ni.st[ni.axis])))
+    dm == 0 || push!(slot, :($dm * $(ni.st[ni.member])))
+    # A member of the cell being written (lag 0, an earlier member): its value
+    # is still in the local it was assigned to before it was stored — the same
+    # value the store put in the buffer (`_try_codegen_recurrence`).
+    if lag == 0
+        ni.nlocal[] += 1
+        return ni.mv[q]
+    end
+    rd = :(u[$(_cg_foldl(:+, slot))])
+    a = ni.isyms[ni.axis]
+    subs = Any[d == ni.axis ? :($a - $lag) : d == ni.member ? q : ni.isyms[d] for d in 1:rank]
+    return :(
+        ($a - $lag >= $(ni.lo[ni.axis])) ? $rd :
+            _recur_unavailable_at($(_cg_tab!(ctx, rg)), $cv, Int[$(subs...)])
+    )
+end
+
+# Are two nodes the same expression? The same object, or the same kind, operator,
+# literal and children, with a gather's array compared by its buffer.
+function _recur_same_node(a::_Node, b::_Node)
+    a === b && return true
+    (
+        a.kind === b.kind && a.op === b.op && a.idx == b.idx && a.sym === b.sym &&
+            reinterpret(UInt64, a.literal) == reinterpret(UInt64, b.literal) &&
+            length(a.children) == length(b.children)
+    ) || return false
+    pa, pb = a.payload, b.payload
+    (
+        pa === pb || (
+            pa isa _ConstGatherArray && pb isa _ConstGatherArray && pa.flat === pb.flat &&
+                pa.strides == pb.strides && pa.dims == pb.dims && pa.boundary == pb.boundary
+        )
+    ) || return false
+    return all(i -> _recur_same_node(a.children[i], b.children[i]), eachindex(a.children))
+end
+
+# Does `n` have the same value at every cell of a lane? Literals, operators over
+# such, gathers of other arrays whose subscripts are such, and the counters of
+# the lane axes (not the recurrence axis, not the member axis, not the sweep
+# position, and no read of the recurrence itself or of a state).
+function _recur_lane_invariant(n::_Node, lane_refs)
+    k = n.kind
+    k === _NK_LITERAL && return true
+    k === _NK_LOOPVAR && return any(r -> n.payload === r, lane_refs)
+    (k === _NK_OP || k === _NK_CONST_GATHER || k === _NK_LIVE_GATHER) ||
+        return k === _NK_PARAM_GATHER && isempty(n.children)
+    return all(c -> _recur_lane_invariant(c, lane_refs), n.children)
+end
+
+# LANE GUARD. When every member's cell body is `ifelse(g, k_p, body_p)` with one
+# and the same condition `g` that does not vary along the lane and literal
+# `k_p`, the condition is tested once per lane: a lane where it holds is filled
+# with the literals, the others run the bodies. Each cell gets the value the
+# `ifelse` gives it. (A column of a radiative-transfer solve that lies in the
+# dark is such a lane.) Returns `(g, [k_1 … k_M])`, or `nothing`.
+function _recur_common_guard(bps::Vector{_Node}, lane_refs)
+    isempty(bps) && return nothing
+    g = nothing
+    lits = Float64[]
+    for b in bps
+        (b.kind === _NK_OP && b.op === :ifelse && length(b.children) == 3) || return nothing
+        c, k = b.children[1], b.children[2]
+        k.kind === _NK_LITERAL || return nothing
+        if g === nothing
+            _recur_lane_invariant(c, lane_refs) || return nothing
+            g = c
+        else
+            _recur_same_node(g, c) || return nothing
+        end
+        push!(lits, k.literal)
+    end
+    return (g, lits)
+end
+
+function _try_codegen_recurrence(sw::_RecurrenceSweep; member::Int = 0)
+    _recurrence_sweep_form() === :cell && return _try_codegen_recurrence_cell(sw)
+    ctx = _CGCtx(_codegen_node_budget())
+    kc = _CGScalarCtx()
+    cv = _cg_name(ctx, "c")
+    kc.loops[sw.cur] = cv
+    rank = length(sw.dims)
+    isyms = Symbol[_cg_name(ctx, "oi") for _ in 1:rank]
+    for d in 1:rank
+        kc.loops[sw.out_refs[d]] = isyms[d]
+        # The frame counters' ranges, as every other loop of the scalar tier
+        # declares its own (`kc.spans`): a read of another array whose subscript
+        # is then known to stay on its axis is emitted without the per-read
+        # boundary test (`_cg_const_gather`).
+        kc.spans[sw.out_refs[d]] = (sw.lo[d], sw.lo[d] + sw.dims[d] - 1)
+    end
+    axis = sw.order[1]
+    w = _recurrence_sweep_weights(sw.order, sw.dims)
+    # The member axis of a stacked group is written out when it is laid out as
+    # the stacking lays it out: the trailing axis (so the innermost of the
+    # sweep), members 1…M from the block's first cell, and no fold of its own.
+    M = (
+        member != 0 && member != axis && sw.order[end] == member &&
+            sw.fold === nothing && sw.lo[member] == 1 &&
+            sw.dims[member] <= _RECUR_MEMBER_UNROLL_MAX
+    ) ? sw.dims[member] : 0
+    # The lanes, outermost first: the frame axes other than the recurrence axis
+    # (and the written-out member axis), the last one outermost, so that a
+    # column-major block is walked with its largest stride outermost.
+    lanes = Int[d for d in rank:-1:1 if d != axis && !(M > 0 && d == member)]
+    lo = Any[_cg_geo!(ctx, sw.lo[d], (sw.lo, d)) for d in 1:rank]
+    len = Any[_cg_geo!(ctx, sw.dims[d], (sw.dims, d)) for d in 1:rank]
+    st = Any[_cg_geo!(ctx, sw.strides[d], (sw.strides, d), true) for d in 1:rank]
+    wt = Any[_cg_geo!(ctx, w[d], (w, d), true) for d in 1:rank]
+    kvs = Symbol[]
+    if sw.fold !== nothing
+        for r in sw.fold.refs
+            kv = _cg_name(ctx, "kk")
+            kc.loops[r] = kv
+            push!(kvs, kv)
+        end
+    end
+    pcv = _cg_name(ctx, "pc")
+    offv = _cg_name(ctx, "off")
+    cells = Any[]
+    nres = Ref(0)
+    gcond = Ref{Any}(nothing)             # the lane guard's condition as emitted, and each member's literal under it
+    glits = Float64[]
+    mv = Symbol[_cg_name(ctx, "mv") for _ in 1:M]
+    ni = _RecurNest(
+        sw.cur, sw.out_refs, isyms, lo, st, axis, M > 0 ? member : 0, Ref(0), offv,
+        Ref(0), Ref(0), mv, Ref(0), fill(false, M)
+    )
+    try
+        task_local_storage(:ess_recur_nest, ni) do
+            if M > 0
+                mref = sw.out_refs[member]
+                bps = _Node[_recur_member_body(sw.body, mref, p, _NodeMap{_Node}(), nres) for p in 1:M]
+                guard = _recur_common_guard(bps, Any[sw.out_refs[d] for d in lanes])
+                if guard !== nothing
+                    gcond[] = _cg_emit(ctx, kc, guard[1])
+                    append!(glits, guard[2])
+                    bps = _Node[b.children[3] for b in bps]
+                end
+                for p in 1:M
+                    ni.p[] = p
+                    push!(cells, _cg_emit(ctx, kc, bps[p]))
+                end
+            else
+                term = _cg_emit(ctx, kc, sw.body)
+                push!(cells, sw.fold === nothing ? term : _cg_fold(ctx, sw.fold, pcv, kvs, term))
+            end
+        end
+    catch err
+        err isa _CodegenDecline || rethrow()
+        return err.reason
+    end
+    base = _cg_geo!(ctx, sw.base, (sw, :base))
+    cl = _cg_name(ctx, "cl")      # sweep position and buffer offset of the lane …
+    ol = _cg_name(ctx, "ol")
+    ca = _cg_name(ctx, "ca")      # … and of the lane's cell at this position of the recurrence axis
+    oa = _cg_name(ctx, "oa")
+    # Each member's value is held in a local of the lane's loop body as well as
+    # stored: a later member of the same cell reads the local
+    # (`_cg_recur_gather_nest`), not the buffer. The local is the value
+    # converted to the buffer's element type, i.e. what the store writes and a
+    # load would read back.
+    # A group TEMPORARY (recurrence_group.jl: no equation outside the group reads
+    # it, and the stacked model holds no array for it) is not stored when the
+    # group reads it only at the cell being written, where the local serves.
+    # Any read this emitter did not write as a direct one keeps every store.
+    gt = get(task_local_storage(), :ess_group_temporaries, nothing)
+    tq = (M > 0 && gt isa AbstractDict) ? get(gt, sw.name, nothing) : nothing
+    nostore = Bool[
+        tq !== nothing && length(tq) == M && tq[p] && !ni.lagged[p] && ni.nslow[] == 0
+            for p in 1:M
+    ]
+    inner = if M > 0
+        Expr(
+            :block, (
+                :(
+                        local $(mv[p]) = $(
+                            Expr(
+                                :let, Expr(:block), Expr(
+                                    :block,
+                                    :(local $(isyms[member]) = $p),
+                                    :(local $cv = $ca + $(p - 1) * $(wt[member])),
+                                    :(local $offv = $oa + $(p - 1) * $(st[member])),
+                                    :(local $pcv = $offv + 1),
+                                    :(local _cgmvv = convert(eltype(u), $(cells[p]))),
+                                    (nostore[p] ? () : (:(u[$base + $offv] = _cgmvv),))...,
+                                    :_cgmvv
+                                )
+                            )
+                        )
+                    ) for p in 1:M
+            )...
+        )
+    else
+        Expr(
+            :block,
+            :(local $cv = $ca),
+            :(local $offv = $oa),
+            :(local $pcv = $offv + 1),
+            :(u[$base + $offv] = $(cells[1]))
+        )
+    end
+    along(body) = quote
+        for $(isyms[axis]) in $(lo[axis]):($(lo[axis]) + $(len[axis]) - 1)
+            local $ca = $cl + ($(isyms[axis]) - $(lo[axis])) * $(wt[axis])
+            local $oa = $ol + ($(isyms[axis]) - $(lo[axis])) * $(st[axis])
+            $body
+        end
+    end
+    walk = if gcond[] === nothing
+        along(inner)
+    else
+        # the lane guard (`_recur_common_guard`): the members' literals where it holds
+        fillk = Expr(
+            :block, (
+                :(u[$base + $oa + $(p - 1) * $(st[member])] = convert(eltype(u), $(glits[p])))
+                    for p in 1:M if !nostore[p]
+            )...
+        )
+        :(
+            if $(gcond[]) != 0
+                $(along(fillk))
+            else
+                $(along(inner))
+            end
+        )
+    end
+    nest = quote
+        local $cl = $(_cg_foldl(:+, Any[0, (:(($(isyms[d]) - $(lo[d])) * $(wt[d])) for d in lanes)...]))
+        local $ol = $(_cg_foldl(:+, Any[0, (:(($(isyms[d]) - $(lo[d])) * $(st[d])) for d in lanes)...]))
+        $walk
+    end
+    # The lanes as ONE loop over their ordinal (the lowest lane axis fastest),
+    # so that a chunk is a run of ordinals: `_chunk_ordinals` of the lane count.
+    lv = _cg_name(ctx, "ln")
+    rv = _cg_name(ctx, "r")
+    seek = Any[:(local $rv = $lv)]
+    for d in reverse(lanes)
+        push!(seek, :(local $(isyms[d]) = $(lo[d]) + $rv % $(len[d])))
+        push!(seek, :($rv = div($rv, $(len[d]))))
+    end
+    nlv = _cg_name(ctx, "nl")
+    la = _cg_name(ctx, "la")
+    lz = _cg_name(ctx, "lz")
+    ln = LineNumberNode(0, Symbol("ess-recurrence-sweep"))
+    loop = quote
+        $(ctx.geosink...)
+        local $nlv = $(_cg_foldl(:*, Any[1, (len[d] for d in lanes)...]))
+        local ($la, $lz) = _chunk_ordinals($nlv, _cgc, _cgn)
+        for $lv in $la:($lz - 1)
+            $(seek...)
+            $nest
+        end
+    end
+    ngrp = length(ctx.tab_types)
+    grpstmts = Any[:(local $(_cg_grp_sym(g)) = tabs[$g]) for g in 1:ngrp]
+    ex = Expr(
+        :function, Expr(:tuple, :u, :p, :t, :tabs, :_cgc, :_cgn),
+        Expr(
+            :block, grpstmts...,
+            :(local _cgT = _rhs_value_type(u, p, t)),
+            ctx.helpers...,
+            Expr(:macrocall, Symbol("@inbounds"), ln, loop),
+            :(return nothing)
+        )
+    )
+    f = RuntimeGeneratedFunctions.RuntimeGeneratedFunction(
+        @__MODULE__, @__MODULE__, ex
+    )
+    tabpack = ntuple(g -> Vector{ctx.tab_types[g]}(ctx.tab_objs[g]), ngrp)
+    nlanes = prod(Int[sw.dims[d] for d in lanes]; init = 1)
+    get(ENV, "ESS_RECURRENCE_SWEEP_REPORT", "") == "1" && println(
+        "ess recurrence sweep '", first(sw.name, 60), "': nest form, ", sw.ncells, " cells, ",
+        nlanes, " lanes (", length(lanes), " axes), ", M, " members written out, ", nres[],
+        " member tests resolved, self-reads ", ni.nfast[], " direct (", ni.nlocal[], " of them from the cell's locals) + ", ni.nslow[], " general; ",
+        count(nostore), " members not stored (temporaries)", gcond[] === nothing ? "" : "; lane guard tested once per lane"
+    )
+    return _RecurrenceSweep(
+        sw.name, f, tabpack, sw.body, sw.fold, sw.out_refs, sw.cur,
+        sw.order, sw.lo, sw.dims, sw.base, sw.strides, sw.ncells,
+        _SecTCache(nlanes, true, _ac_work(sw.ncells, sw.fold, sw.body))
+    )
+end
+
+# The first writing (see above): one loop over the sweep position.
+function _try_codegen_recurrence_cell(sw::_RecurrenceSweep)
     ctx = _CGCtx(_codegen_node_budget())
     kc = _CGScalarCtx()
     cv = _cg_name(ctx, "c")
@@ -600,7 +1047,7 @@ function _try_codegen_recurrence(sw::_RecurrenceSweep)
     ngrp = length(ctx.tab_types)
     grpstmts = Any[:(local $(_cg_grp_sym(g)) = tabs[$g]) for g in 1:ngrp]
     ex = Expr(
-        :function, Expr(:tuple, :u, :p, :t, :tabs),
+        :function, Expr(:tuple, :u, :p, :t, :tabs, :_cgc, :_cgn),
         Expr(
             :block, grpstmts...,
             :(local _cgT = _rhs_value_type(u, p, t)),
@@ -615,7 +1062,7 @@ function _try_codegen_recurrence(sw::_RecurrenceSweep)
     tabpack = ntuple(g -> Vector{ctx.tab_types[g]}(ctx.tab_objs[g]), ngrp)
     return _RecurrenceSweep(
         sw.name, f, tabpack, sw.body, sw.fold, sw.out_refs, sw.cur,
-        sw.order, sw.lo, sw.dims, sw.base, sw.strides, sw.ncells
+        sw.order, sw.lo, sw.dims, sw.base, sw.strides, sw.ncells, _SecTCache(0, false)
     )
 end
 
@@ -627,6 +1074,15 @@ function _cg_recur_gather(ctx::_CGCtx, kc::_CGScalarCtx, nd::_Node)
     rg = nd.payload::_RecurGather
     cv = get(kc.loops, rg.cur, nothing)
     cv === nothing && throw(_CodegenDecline(:recur_cursor_out_of_scope))
+    ni = get(task_local_storage(), :ess_recur_nest, nothing)
+    if ni isa _RecurNest && ni.cur === rg.cur
+        direct = _cg_recur_gather_nest(ctx, ni, nd, rg, cv)
+        if direct !== nothing
+            ni.nfast[] += 1
+            return direct
+        end
+        ni.nslow[] += 1
+    end
     rgv = _cg_name(ctx, "rga")
     base = _cg_geo!(ctx, rg.base, (rg, :base))
     inner = _cg_recur_gather_dim(ctx, kc, nd, rg, rgv, cv, 1, Any[0], Any[base], Symbol[])
