@@ -1508,6 +1508,10 @@ function _derive_lane_repl(
     )
     env = Dict{String, Int}()
     ev(loop) = _ev_lane(le, rec, loop, env, idx_names, var_map, const_arrays)
+    # The box's cell the strides and offsets below are taken at, when the lane's
+    # index is a sum of per-axis terms (SEPARABLE SUBSCRIPTS): its box checks
+    # then walk the axis lines through it instead of every cell.
+    axes = (!structural && _separable_idx_args(rec, idx_names)) ? rep : nothing
     if rec.kind == LANE_STATE
         slot_rep = ev(rep)
         if slot_rep == 0                              # ghost → literal 0.0
@@ -1538,9 +1542,12 @@ function _derive_lane_repl(
             end
         end
         uniform && (
+            # (the slot is a sum of per-subscript terms only for an affine
+            # layout; the name-keyed lookup keeps the full walk)
             structural || _box_holds(
                 box, run, D,
-                () -> _lane_box_key(:offset, rec, idx_names, box)
+                () -> _lane_box_key(:offset, rec, idx_names, box);
+                axes = rec.affine === nothing ? nothing : axes
             ) do l
                 sc = ev(l)
                 sc != 0 && sc - _box_oln(base, strides, l, D) == Δ
@@ -1678,7 +1685,7 @@ function _derive_lane_repl(
         end
         structural || _box_holds(
             box, run, D,
-            () -> _lane_box_key(:const, rec, idx_names, box)
+            () -> _lane_box_key(:const, rec, idx_names, box); axes = axes
         ) do l
             (off + sum((l[d] - 1) * s[d] for d in 1:D)) == clin(l)
         end || return _materialize_const_box(
@@ -1729,7 +1736,7 @@ function _derive_lane_repl(
         end
         if !structural && !_box_holds(
                 box, run, D,
-                () -> _lane_box_key(:forcing, rec, idx_names, box)
+                () -> _lane_box_key(:forcing, rec, idx_names, box); axes = axes
             ) do l
                 (off + sum((l[d] - 1) * s[d] for d in 1:D)) == ev(l)
             end
@@ -2014,6 +2021,107 @@ function _guarded_box_repl(
     end
 end
 
+# SEPARABLE SUBSCRIPTS — the box check along the axes.
+# A lane's linear index (const and live-forcing lanes) or affine state slot is
+# `c + Σ_j stride_j · sub_j`. When every subscript `sub_j` reads AT MOST ONE loop
+# index (a clamp `max(k - 1, 1)`, a table gather `index(tbl, k)`, a `mod`: any
+# function of one index), that index is a SUM of per-axis terms,
+# `Σ_d h_d(l_d)`. The checks `_derive_lane_repl` makes over a box compare it
+# with an affine map `A(l) = off + Σ_d (l_d - 1)·s_d` whose strides were taken
+# at the box's first cell `rep`, so
+#
+#     A ≡ lin on the box   ⟺   A = lin on each of the D axis lines through rep
+#
+# (⟸: on the line of axis d, `h_d(x) - h_d(rep_d) = (x - rep_d)·s_d` for every
+# x of the box's range; summing over d gives every cell. ⟹ is trivial.) The
+# same holds for "no cell is a ghost and the slot offset is Δ": a subscript is
+# out of its bounds, or not, by its one index alone, so a ghost anywhere is a
+# ghost on that index's axis line. It does NOT hold for "every cell is a ghost"
+# (`_ghost_box`), which therefore keeps the full walk.
+# Exact, and Σ_d n_d evaluations instead of Π_d n_d: the per-cell walk was a
+# fifth of the build of a part whose fills read large arrays through clamped
+# and table subscripts.
+# ESS_BOX_CHECK_AXES (read at build): "0" keeps the full walk everywhere;
+# "verify" makes both and throws when they disagree (tests).
+_box_axes_mode() = get(ENV, "ESS_BOX_CHECK_AXES", "1")
+# How many box checks the axis lines have answered (a count for tests).
+const _BOX_AXES_CHECKS = Threads.Atomic{Int}(0)
+
+# The loop indices `e` reads, pushed onto `acc`; `false` when it cannot be told
+# (a node with bound variables of its own), which the caller treats as
+# "not separable".
+function _idx_loop_names!(acc::Vector{String}, e::ASTExpr, idx_names)::Bool
+    if e isa VarExpr
+        nm = (e::VarExpr).name
+        (nm in idx_names && !(nm in acc)) && push!(acc, nm)
+        return true
+    end
+    e isa OpExpr || return true
+    o = e::OpExpr
+    (
+        o.ranges === nothing && o.output_idx === nothing && o.bindings === nothing &&
+            o.expr_body === nothing && o.lower === nothing && o.upper === nothing &&
+            o.filter === nothing && o.key === nothing && o.values === nothing
+    ) || return false
+    for a in o.args
+        _idx_loop_names!(acc, a, idx_names) || return false
+    end
+    return true
+end
+
+# Does every subscript of the lane read at most one loop index?
+function _separable_idx_args(rec::_LaneRecipe, idx_names)::Bool
+    _box_axes_mode() == "0" && return false
+    acc = String[]
+    for a in rec.idx_args
+        empty!(acc)
+        (_idx_loop_names!(acc, a, idx_names) && length(acc) <= 1) || return false
+    end
+    return true
+end
+
+# Does `pred` hold on the D axis lines of the box through its cell `rep`?
+function _holds_on_axes(pred, box, D, rep)
+    l = collect(Int, rep)
+    pred(l) || return false
+    for d in 1:D
+        keep = l[d]
+        for x in box[d]
+            x == keep && continue
+            l[d] = x
+            if !pred(l)
+                l[d] = keep
+                return false
+            end
+        end
+        l[d] = keep
+    end
+    return true
+end
+
+# `_holds_on_box` for a check that is separable (`axes` = the box's cell the
+# strides were taken at) or not (`axes === nothing`). Whatever a subscript
+# raises on an axis line (out of range, a missing cell) it raises at a cell of
+# the box, so the full walk meets it too: the check is then left to the full
+# walk, which raises the error the per-cell check always raised.
+function _holds_on(pred, box, D, axes)
+    axes === nothing && return _holds_on_box(pred, box, D)
+    fast = try
+        _holds_on_axes(pred, box, D, axes)
+    catch
+        return _holds_on_box(pred, box, D)
+    end
+    Threads.atomic_add!(_BOX_AXES_CHECKS, 1)
+    if _box_axes_mode() == "verify"
+        full = _holds_on_box(pred, box, D)
+        full == fast || error(
+            "ESS_BOX_CHECK_AXES=verify: the axis-line check answered $(fast), " *
+                "the per-cell check $(full), over the box $(box)"
+        )
+    end
+    return fast
+end
+
 # Does `pred(loop)` hold at EVERY cell of the box? The exact counterpart of a
 # corner check, for a lane whose subscripts are not structurally affine
 # (`_affine_idx_expr`): such a subscript can be arbitrary data (an
@@ -2038,13 +2146,13 @@ end
 # recorded as the error, and raises again. `key()` names the check: the lane
 # (its kind, variable, subscripts and bounds), the box, the loop names and the
 # site.
-function _box_holds(pred, box, run, D, key)
+function _box_holds(pred, box, run, D, key; axes = nothing)
     spec = _range_spec_now()
     memo = _range_memo(spec)
     if run === box
-        memo === nothing && return _holds_on_box(pred, box, D)
-        _range_memo_records(spec) || return _holds_on_box(pred, box, D)
-        v = _box_answer(pred, box, D)
+        memo === nothing && return _holds_on(pred, box, D, axes)
+        _range_memo_records(spec) || return _holds_on(pred, box, D, axes)
+        v = _box_answer(pred, box, D, axes)
         k = key()
         lock(() -> get!(memo.verdicts, k, v), memo.lock)
         v isa Exception && throw(v)
@@ -2053,17 +2161,19 @@ function _box_holds(pred, box, run, D, key)
     k = key()
     v = memo === nothing ? nothing : lock(() -> get(memo.verdicts, k, nothing), memo.lock)
     if v === nothing
-        v = _box_answer(pred, box, D)
+        v = _box_answer(pred, box, D, axes)
         memo === nothing || lock(() -> get!(memo.verdicts, k, v), memo.lock)
     end
     v isa Exception && throw(v)
+    # A separable check that holds on the box holds on the tile's cells of it.
+    axes === nothing || return v::Bool
     return (v::Bool) && _holds_on_box(pred, run, D)
 end
 
 # `_holds_on_box`'s answer, or the out-of-range error it raised.
-function _box_answer(pred, box, D)
+function _box_answer(pred, box, D, axes = nothing)
     try
-        return _holds_on_box(pred, box, D)
+        return _holds_on(pred, box, D, axes)
     catch err
         _is_const_oob(err) || rethrow()
         return err

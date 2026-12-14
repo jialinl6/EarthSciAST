@@ -61,6 +61,10 @@ include("testutils.jl")  # shared prelude: repo root, AST builders, _normj, _req
     # options (temporaries, fusion, slice aliasing, the first loop writing, the
     # lane guard): each gives the default's values to the bit.
     include("recurrence_group_discrete_test.jl")
+    # The box check along the axes: for subscripts that each read one loop
+    # index, the axis-line walk answers as the per-cell walk does, and the
+    # classifier leaves every other index map to the per-cell walk.
+    include("box_check_axes_test.jl")
     # Observed dependency cycles (esm-spec §4.9.6, issue #181). Sits beside the
     # recurrence pass because the two share the CANDIDACY gate that decides
     # which of them owns a self-edge (CONFORMANCE_SPEC §5.19.5).
