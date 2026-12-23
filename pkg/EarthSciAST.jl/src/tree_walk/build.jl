@@ -3347,14 +3347,23 @@ function _alias_cache_block(src::Array{Float64}, off::Int, dims::Vector{Int})
     return Base.wrap(Array, Base.memoryref(getfield(src, :ref), off + 1), Tuple(dims))::Array{Float64}
 end
 
+include("discrete_tile.jl")
+
 function _build_discrete_materializer!(
         mut::DiscreteMaterializer,
         discrete_vars, discrete_defs::Dict{String, ASTExpr}, resolved_obs::Dict{String, ASTExpr},
         array_var_info, var_map::AbstractDict{String, Int}, const_arrays::AbstractDict,
-        pgather::AbstractDict, param_sym_set, reg_funcs, p, n_states::Int
+        pgather::AbstractDict, param_sym_set, reg_funcs, p, n_states::Int;
+        tile_model = nothing
     )
     isempty(discrete_vars) && return nothing
     order = _discrete_fill_order(discrete_vars, discrete_defs)
+    plan = tile_model === nothing || !_array_cascade_on() ? nothing :
+        _discrete_tile_plan(tile_model, order, discrete_defs, resolved_obs)
+    if plan !== nothing
+        order = plan.order
+        discrete_defs = plan.small
+    end
     caches = Dict{String, Array{Float64}}()
     cells_of = Dict{String, Tuple{Vector{String}, Vector{Vector{Int}}}}()
     aliased = Set{String}()               # vars whose cache is a run of another var's (see `_discrete_trailing_slice`)
@@ -3411,6 +3420,8 @@ function _build_discrete_materializer!(
     #    `index(other_discrete, i)` stays a pgather over that cache (other discrete
     #    vars are excluded from `resolved_obs`).
     fills = Any[]                         # one per var, in dependency order
+    local_pg, storage = plan === nothing ? (pgather, nothing) :
+        _tile_storage(plan, caches, pgather)
     for name in order
         if name in aliased                # its cache is its source's memory: nothing to fill
             push!(fills, _ -> nothing)
@@ -3437,7 +3448,9 @@ function _build_discrete_materializer!(
             push!(
                 fills, _compile_discrete_fill(
                     name, rop, Int[length(r) for r in rngs],
-                    cvec, resolved_obs, const_arrays, pgather, param_sym_set, reg_funcs
+                    cvec, resolved_obs, const_arrays,
+                    plan !== nothing && name in plan.local_vars ? local_pg : pgather,
+                    param_sym_set, reg_funcs
                 )
             )
             continue
@@ -3499,7 +3512,10 @@ function _build_discrete_materializer!(
     fcount = Ref(0)
     ftime === nothing || push!(_DISCRETE_FILL_TIMING, (copy(order), ftime, fcount))
     function materialize!(q = filled_p[])
-        if ftime === nothing
+        if storage !== nothing
+            _tile_fills!(storage, fills, q, ftime)
+            ftime === nothing || (fcount[] += 1)
+        elseif ftime === nothing
             for fill in fills
                 fill(q)
             end
@@ -3543,9 +3559,19 @@ function _build_discrete_materializer!(
     )
     materialize!()          # initial fill — valid caches for u0 seeding + first step
     ftime === nothing || (fill!(ftime, 0.0); fcount[] = 0)      # the timing starts after the build's own fill
+    if plan !== nothing
+        for name in plan.local_vars
+            if name in plan.exports
+                a = pgather[name]
+                caches[name] = reshape(a.flat, Tuple(a.dims))
+            else
+                delete!(caches, name)
+            end
+        end
+    end
     mut.caches = caches
     mut.materialize! = materialize!
-    mut.var_order = order
+    mut.var_order = plan === nothing ? order : filter(n -> haskey(caches, n), order)
     refill = _DiscreteRefill{typeof(pp), typeof(materialize!)}(stamp, materialize!, epoch, filled_epoch)
     mut.refresh! = () -> refill(nothing)
     return refill
@@ -5166,7 +5192,8 @@ function _build_compile_evaluator(
         @_bench :discrete_mat _build_discrete_materializer!(
             materialize_out, cls.discrete_vars,
             parts.discrete_defs, resolved_obs, layout.array_var_info, layout.var_map,
-            const_registry, pgather, param_sym_set, reg_funcs, p, n_states
+            const_registry, pgather, param_sym_set, reg_funcs, p, n_states;
+            tile_model = form === :inplace && inspect === nothing ? model : nothing
         )
 
     # ---- The compiled observed program's context (observed_program.jl) ----
