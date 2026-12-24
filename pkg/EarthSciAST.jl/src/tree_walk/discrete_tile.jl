@@ -85,6 +85,14 @@ function _discrete_tile_plan(model, order, defs, resolved)
     for eq in something(model.initialization_equations, ())
         union!(exports, intersect(_referenced_var_names(eq.rhs), local_vars))
     end
+    prefix = get(ENV, "ESS_DISCRETE_PACK_OUTPUT", "")
+    if !isempty(prefix)
+        inner = get(ENV, "ESS_DISCRETE_PACK_INNER", "")
+        plan = _guarded_tile_plan(order, defs, resolved, deps, local_vars, exports,
+                                  positions, axis, width, rows, prefix, inner)
+        plan === nothing || return plan
+        println("DISCRETE_PACK declined for prefix $prefix")
+    end
     inputs = Set{String}()
     small = copy(defs)
     for n in local_vars
@@ -99,7 +107,7 @@ function _discrete_tile_plan(model, order, defs, resolved)
     pre = filter(n -> !(n in local_vars), order)
     tiles = filter(in(local_vars), order)
     return (;width, rows, positions, inputs, exports, local_vars, small,
-            order = vcat(pre,tiles), before = length(pre))
+            order = vcat(pre,tiles), before = length(pre), packing = nothing)
 end
 
 struct _TileBuffer
@@ -162,7 +170,8 @@ function _tile_storage(plan, caches, pgather)
         end
     end
     println("DISCRETE_TILE rows=$(plan.rows) width=$(plan.width) tiled=$(length(plan.local_vars)) inputs=$(length(reads)) outputs=$(length(writes))")
-    return local_pg, (; reads, writes, before=plan.before, rows=plan.rows, width=plan.width)
+    packing = plan.packing === nothing ? nothing : _tile_pack_storage(plan, caches)
+    return local_pg, (; reads, writes, packing, before=plan.before, rows=plan.rows, width=plan.width)
 end
 
 function _tile_fills!(storage, fills, q, timing)
@@ -172,6 +181,7 @@ function _tile_fills!(storage, fills, q, timing)
         fills[i](q)
         timing === nothing || (timing[i] += (time_ns()-t0)*1e-9)
     end
+    storage.packing === nothing || return _packed_fills!(storage, fills, q, timing)
     for start in 1:width:rows
         n = min(width, rows-start+1)
         for item in reads
@@ -188,3 +198,5 @@ function _tile_fills!(storage, fills, q, timing)
     end
     return nothing
 end
+
+include("discrete_pack.jl")
