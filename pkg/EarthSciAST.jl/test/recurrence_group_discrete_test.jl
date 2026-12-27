@@ -171,14 +171,14 @@ function _rg_build(n, m, src; guard::Bool = false, env = Pair{String, String}[])
 end
 
 const _RG_OPTIONS = [
-    "previous member values" => ["ESS_RECURRENCE_GROUP_CARRY" => "1"],
-    "previous values with fusion" => ["ESS_RECURRENCE_GROUP_CARRY" => "1",
-        "ESS_RECURRENCE_GROUP_TEMPORARIES" => "1", "ESS_RECURRENCE_GROUP_FUSE" => "1"],
     "temporaries" => ["ESS_RECURRENCE_GROUP_TEMPORARIES" => "1"],
     "temporaries + fusion" => ["ESS_RECURRENCE_GROUP_TEMPORARIES" => "1", "ESS_RECURRENCE_GROUP_FUSE" => "1"],
     "fusion alone" => ["ESS_RECURRENCE_GROUP_FUSE" => "1"],
     "slices copied" => ["ESS_DISCRETE_SLICE_ALIAS" => "0"],
     "first writing of the loop" => ["ESS_RECURRENCE_SWEEP" => "cell"],
+    "previous member values" => ["ESS_RECURRENCE_GROUP_CARRY" => "1"],
+    "previous values with fusion" => ["ESS_RECURRENCE_GROUP_CARRY" => "1",
+        "ESS_RECURRENCE_GROUP_TEMPORARIES" => "1", "ESS_RECURRENCE_GROUP_FUSE" => "1"],
 ]
 
 @testset "recurrence groups in the discrete caches" begin
