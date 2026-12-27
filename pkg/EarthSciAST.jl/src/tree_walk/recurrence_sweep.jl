@@ -650,6 +650,8 @@ struct _RecurNest
     mv::Vector{Symbol}                    # written-out member axis: the local that holds each member's value of the cell being written
     nlocal::Base.RefValue{Int}
     lagged::Vector{Bool}                  # written-out member axis: members the group reads at an earlier position
+    previous::Vector{Symbol}              # optional per-lane locals from the immediately preceding position
+    carried::Vector{Bool}                 # members actually read at lag one
 end
 
 # A subscript that is the axis's own counter minus an integer constant: that
@@ -714,7 +716,15 @@ function _cg_recur_gather_nest(ctx::_CGCtx, ni::_RecurNest, nd::_Node, rg::_Recu
         ni.nlocal[] += 1
         return ni.mv[q]
     end
-    rd = :(u[$(_cg_foldl(:+, slot))])
+    # Only direct one-step reads within a written-out group are eligible.
+    # The original availability test below still rejects a first-position
+    # read. Keep the buffer stores for longer lags and external consumers.
+    rd = if lag == 1 && ni.member != 0 && !isempty(ni.previous)
+        ni.carried[q] = true
+        ni.previous[q]
+    else
+        :(u[$(_cg_foldl(:+, slot))])
+    end
     a = ni.isyms[ni.axis]
     subs = Any[d == ni.axis ? :($a - $lag) : d == ni.member ? q : ni.isyms[d] for d in 1:rank]
     return :(
@@ -829,9 +839,11 @@ function _try_codegen_recurrence(sw::_RecurrenceSweep; member::Int = 0)
     gcond = Ref{Any}(nothing)             # the lane guard's condition as emitted, and each member's literal under it
     glits = Float64[]
     mv = Symbol[_cg_name(ctx, "mv") for _ in 1:M]
+    carry = M > 0 && get(ENV, "ESS_RECURRENCE_GROUP_CARRY", "") == "1"
+    previous = carry ? Symbol[_cg_name(ctx, "prev") for _ in 1:M] : Symbol[]
     ni = _RecurNest(
         sw.cur, sw.out_refs, isyms, lo, st, axis, M > 0 ? member : 0, Ref(0), offv,
-        Ref(0), Ref(0), mv, Ref(0), fill(false, M)
+        Ref(0), Ref(0), mv, Ref(0), fill(false, M), previous, fill(false, M)
     )
     try
         task_local_storage(:ess_recur_nest, ni) do
@@ -907,6 +919,13 @@ function _try_codegen_recurrence(sw::_RecurrenceSweep; member::Int = 0)
             :(u[$base + $offv] = $(cells[1]))
         )
     end
+    # Update only after the whole frame. A later member may still need
+    # another member's old value even after that member has been rewritten.
+    # mv holds exactly the converted value used for the buffer store.
+    carried = findall(ni.carried)
+    for p in carried
+        push!(inner.args, :($(previous[p]) = $(mv[p])))
+    end
     along(body) = quote
         for $(isyms[axis]) in $(lo[axis]):($(lo[axis]) + $(len[axis]) - 1)
             local $ca = $cl + ($(isyms[axis]) - $(lo[axis])) * $(wt[axis])
@@ -933,6 +952,7 @@ function _try_codegen_recurrence(sw::_RecurrenceSweep; member::Int = 0)
         )
     end
     nest = quote
+        $((:(local $(previous[p])) for p in carried)...)
         local $cl = $(_cg_foldl(:+, Any[0, (:(($(isyms[d]) - $(lo[d])) * $(wt[d])) for d in lanes)...]))
         local $ol = $(_cg_foldl(:+, Any[0, (:(($(isyms[d]) - $(lo[d])) * $(st[d])) for d in lanes)...]))
         $walk
@@ -980,7 +1000,8 @@ function _try_codegen_recurrence(sw::_RecurrenceSweep; member::Int = 0)
         "ess recurrence sweep '", first(sw.name, 60), "': nest form, ", sw.ncells, " cells, ",
         nlanes, " lanes (", length(lanes), " axes), ", M, " members written out, ", nres[],
         " member tests resolved, self-reads ", ni.nfast[], " direct (", ni.nlocal[], " of them from the cell's locals) + ", ni.nslow[], " general; ",
-        count(nostore), " members not stored (temporaries)", gcond[] === nothing ? "" : "; lane guard tested once per lane"
+        count(nostore), " members not stored (temporaries)", gcond[] === nothing ? "" : "; lane guard tested once per lane",
+        isempty(carried) ? "" : "; carry from previous position: $(length(carried)) members"
     )
     return _RecurrenceSweep(
         sw.name, f, tabpack, sw.body, sw.fold, sw.out_refs, sw.cur,
